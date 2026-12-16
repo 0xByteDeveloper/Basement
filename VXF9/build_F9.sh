@@ -18,7 +18,7 @@ if [ -z "$ZIG" ]; then
   exit 1
 fi
 
-if [ "$ARCH" = "x64" ]; then TARGET=x86_64-windows-gnu; else TARGET=i686-windows-gnu; fi
+if [ "$ARCH" = "x64" ]; then TARGET=x86_64-windows-gnu; else TARGET=x86-windows-gnu; fi
 
 CXXFLAGS="-target $TARGET -std=c++17 -O1 -DNOMINMAX -DWIN32_LEAN_AND_MEAN \
   -I$SHIM -I$SRC -I$SRC/ImGui -I$SHIM/capstone"
