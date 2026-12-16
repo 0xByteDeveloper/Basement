@@ -148,31 +148,8 @@ class InstanceManager {
 public:
     static InstanceManager& I() { static InstanceManager m; return m; }
 
-    // FIX (diagnosis aid): last file-load failure reason, so the UI can show
-    // WHICH step failed instead of a generic "Failed to load file".
-    std::string lastLoadError;
-
     // === Instance Creation/Removal ===
-    // x10-duzeltme-6: ayni dosya zaten acik mi? (kopye olusumunu engelle)
-    // Windows yollarinde harf buyuk/kucuk ve \ / farki onemsizdir.
-    std::string FindByPath(const std::wstring& path) const {
-        std::wstring want = NormPath(path);
-        for (auto& i : m_instances) {
-            if (!i || !i->loaded || i->type != InstanceType::File) continue;
-            if (NormPath(i->filePath) == want) return i->id;
-        }
-        return "";
-    }
-    static std::wstring NormPath(std::wstring p) {
-        for (auto& c : p) {
-            if (c >= L'A' && c <= L'Z') c = c - L'A' + L'a';
-            if (c == L'\\') c = L'/';
-        }
-        return p;
-    }
-
     std::string CreateFileInstance(const std::wstring& path) {
-        lastLoadError.clear();
         auto inst = std::make_unique<InstanceInfo>();
         inst->id = GenerateId();
         inst->type = InstanceType::File;
@@ -189,18 +166,8 @@ public:
         size_t dp = inst->shortName.find_last_of('.');
         if (dp != std::string::npos) inst->shortName = inst->shortName.substr(0, dp);
 
-        // Load file - report the exact failing step
-        if (!inst->pe.Load(path.c_str())) {
-            lastLoadError = "cannot read/parse PE file";
-            return "";
-        }
-        if (!inst->mem.Create(inst->pe)) {
-            lastLoadError = "cannot build memory image";
-            return "";
-        }
-        if (!inst->dis.Init(inst->pe.is64)) {
-            // cs_open() failed: disassembler engine init (capstone)
-            lastLoadError = "disassembler init failed (capstone)";
+        // Load file
+        if (!inst->pe.Load(path.c_str()) || !inst->mem.Create(inst->pe) || !inst->dis.Init(inst->pe.is64)) {
             return "";
         }
 
@@ -475,13 +442,6 @@ public:
             std::string id = m_instances.back()->id;
             RemoveInstance(id);
         }
-    }
-
-    // x11: kabuk (SystemTab) instance listesi icin
-    std::vector<std::string> GetIds() const {
-        std::vector<std::string> v;
-        for (auto& i : m_instances) if (i) v.push_back(i->id);
-        return v;
     }
 
     InstanceInfo* GetInstance(const std::string& id) {

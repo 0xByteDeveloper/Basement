@@ -14,13 +14,6 @@
 
 #pragma once
 
-// MVPimguiForm: keep ImGui's asserts VISIBLE in the release build. The
-// default assert() aborts silently in a GUI app (no console) - that closed
-// the app without any trace ("memory drops, closes instantly"). The sink is
-// defined in main.cpp: it writes crash_log.txt and shows a message box.
-extern "C" void MVPImGuiAssertFail(const char* expr, const char* file, int line);
-#define IM_ASSERT(_EXPR)  do { if (!(_EXPR)) MVPImGuiAssertFail(#_EXPR, __FILE__, __LINE__); } while (0)
-
 //---- Define assertion handler. Defaults to calling assert().
 // If your macro uses multiple statements, make sure is enclosed in a 'do { .. } while (0)' block so it can be used as a single statement.
 //#define IM_ASSERT(_EXPR)  MyAssert(_EXPR)

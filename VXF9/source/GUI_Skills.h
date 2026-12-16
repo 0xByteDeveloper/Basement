@@ -10,36 +10,9 @@
 #include <algorithm>
 #include <cmath>
 
-#include "PanelLayout.h"
 #include "ImGui/imgui.h"
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "ImGui/imgui_internal.h"
-#include <cstdio>
-#include <cstdarg>
-
-// ---------------------------------------------------------------------------
-// Flight recorder (v7 crash diagnostics): a small always-on trace of what the
-// app was doing when it died. RenderTabContent names the tab/panel being
-// rendered; the crash log dumps the buffer. Plain static buffers, UI thread
-// only, and deliberately no allocation - a crash log must not depend on the
-// heap (the observed crashes are heap reads inside system string functions).
-inline char g_flight[3072] = {};
-inline int g_flightLen = 0;
-inline char g_flightWhere[160] = "startup";
-inline void FlightLog(const char* fmt, ...) {
-    if (!fmt || g_flightLen >= (int)sizeof(g_flight) - 96) return;
-    va_list a;
-    va_start(a, fmt);
-    int n = vsnprintf(g_flight + g_flightLen, (size_t)(sizeof(g_flight) - 1 - g_flightLen), fmt, a);
-    va_end(a);
-    if (n > 0) g_flightLen += n;
-}
-inline void FlightWhere(const char* fmt, ...) {
-    va_list a;
-    va_start(a, fmt);
-    vsnprintf(g_flightWhere, sizeof(g_flightWhere), fmt, a);
-    va_end(a);
-}
 
 using RenderFunc = std::function<void()>;
 
@@ -174,11 +147,6 @@ public:
     std::function<bool(const std::string& tabId)> OnTabClosing;
     // Tab closed callback (called after tab is closed)
     std::function<void(const std::string& tabId)> OnTabClosed;
-    // FIX (x1-class, bookkeeping): called after a tab is moved by drag&drop
-    // or session restore, so the owner (GUIManager) can update its panel
-    // bookkeeping. Without this, DynamicTab.panelId went stale after docking
-    // and later column operations moved tabs to dead panels.
-    std::function<void(const std::string& tabId, const std::string& newPanelId)> OnTabPanelChanged;
 
     // Panel API
     void CreatePanel(PanelSlot slot, const std::vector<std::string>& tabIds);
@@ -197,11 +165,10 @@ public:
     std::string FindPanelContainingTab(const std::string& tabId);
 
     // === DYNAMIC COLUMN API ===
-    static constexpr int kMaxColumns = 10;   // also the size of the width arrays below
     int GetColumnCount() const { return (int)m_columns.size(); }
 
     bool AddColumn() {
-        if ((int)m_columns.size() >= kMaxColumns) return false;
+        if ((int)m_columns.size() >= 10) return false;
 
         int idx = (int)m_columns.size();
         PanelColumn col;
@@ -232,11 +199,6 @@ public:
         CreatePanel(col.botPanelId, {});
 
         m_columns.push_back(col);
-
-        // The new column takes its width from the flex one: with many columns
-        // on a narrow window the fixed ones no longer fit, so have the next
-        // frame fit them (PanelLayout::FitToWindow - a no-op when they fit).
-        NormalizeColumns();
         return true;
     }
 
@@ -288,9 +250,6 @@ public:
             m_focusedPanelId.clear();
 
         m_columns.pop_back();
-
-        // A flex marker on the removed column must not leave the rest without one
-        NormalizeColumns();
         return true;
     }
 
@@ -399,16 +358,7 @@ private:
     void RenderTabContextMenu();  // NEW: Tab context menu
 
     void RenderHSplitter(const char* id, float x, float w, float y, float contentH, float minR, float maxR, float& ratio);
-    void RenderVSplitter(const char* id, float x, float y, float h, int colIndex);
-
-    // Column widths as a plain array for the PanelLayout helpers (math shared
-    // with tests/panel_layout_test.cpp). CollectWidths fills kMaxColumns
-    // entries and returns how many columns there are.
-    int CollectWidths(float* w) const;
-    void StoreWidths(const float* w, int n);
-    PanelLayout::Params ColumnParams() const;
-    void ApplyColumnDrag(int colIndex, float dx);   // one frame of a splitter drag
-    void NormalizeColumns();                        // make a loaded layout usable
+    void RenderVSplitter(const char* id, float x, float y, float h, float minW, float maxW, float& width, bool invert = false);
 
     void BeginTabDrag(const std::string& tabId, const std::string& panelId, ImVec2 mouseOff, int fromIndex);
     void EndTabDrag();
@@ -471,13 +421,6 @@ private:
     ImVec2 m_dragOffset{ 0,0 };
     ImVec2 m_dragStartPos{ 0,0 };
 
-    // The tab the button was pressed on (and nothing else may start a tab drag).
-    // Cleared when the button is released - see RenderTabBar.
-    std::string m_tabPressId;
-    std::string m_tabPressPanelId;
-    int m_tabPressIndex = -1;
-    ImVec2 m_tabPressRect{ 0,0 };
-
     std::string m_hoverPanelId;
     int m_hoverDropIndex = -1;
 
@@ -485,10 +428,7 @@ private:
     bool m_menuActive = false;
 
     std::map<std::string, bool> m_splitterDrag;
-    std::map<std::string, float> m_splitterLastX;   // mouse x of the previous frame of a splitter drag
     std::map<std::string, float> m_tabZoom;
-
-    bool m_fitColumns = false;   // a loaded layout still has to be fitted to the real window size
 
     // === TAB CLOSE / CONTEXT MENU ===
     std::string m_focusedPanelId;           // Currently focused panel

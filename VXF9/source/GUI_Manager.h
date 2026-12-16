@@ -121,6 +121,7 @@ public:
         }
 
         std::string tabId = GenerateSlotTabId(type, slotIndex);
+
         // Zaten varsa onu döndür
         if (m_dynamicTabs.count(tabId)) {
             // FIX (ADD TAB bug): if the caller explicitly requested a different
@@ -172,23 +173,17 @@ public:
                 toRemove.push_back(id);
             }
         }
-        // FIX (x1): route through RemoveTab() so bookkeeping is erased BEFORE
-        // GUI.RemoveTab fires OnTabClosed (recursion guard).
         for (auto& id : toRemove) {
-            RemoveTab(id);
+            GUI.RemoveTab(id);
+            m_dynamicTabs.erase(id);
         }
     }
 
     // Tab kaldır
     void RemoveTab(const std::string& tabId) {
         if (m_dynamicTabs.count(tabId)) {
-            // FIX (x1 CRASH, infinite recursion -> stack overflow): erase the
-            // bookkeeping record BEFORE calling GUI.RemoveTab. The old order
-            // (RemoveTab -> callback -> RemoveTab -> callback ...) never
-            // reached the erase line, so closing any dynamic tab (Ctrl+W,
-            // context menu, column removal) recursed until the stack died.
-            m_dynamicTabs.erase(tabId);
             GUI.RemoveTab(tabId);
+            m_dynamicTabs.erase(tabId);
         }
     }
 
@@ -293,49 +288,28 @@ public:
 
     void LoadSession(std::map<std::string, std::string>& cfg) {
         try {
-            // FIX: one unreadable number used to throw out of this block and
-            // skip everything after it (the dynamic tabs). Bad values keep the
-            // defaults, a width is flex or at least the panel minimum.
-            auto readInt = [&cfg](const std::string& key, int fallback) -> int {
-                try { size_t used = 0; const int v = std::stoi(cfg.at(key), &used); return used > 0 ? v : fallback; }
-                catch (...) { return fallback; }
-            };
-            auto readFloat = [&cfg](const std::string& key, float fallback) -> float {
-                try {
-                    size_t used = 0;
-                    const float v = std::stof(cfg.at(key), &used);
-                    return (used > 0 && std::isfinite(v)) ? v : fallback;
-                }
-                catch (...) { return fallback; }
-            };
-
             // Columns
             if (cfg.count("columnCount")) {
-                const int count = readInt("columnCount", (int)m_columns.size());
+                int count = std::stoi(cfg["columnCount"]);
                 while ((int)m_columns.size() < count) AddPanelColumn();
                 while ((int)m_columns.size() > count && (int)m_columns.size() > m_minColumns) RemovePanelColumn();
 
                 for (int i = 0; i < count && i < (int)m_columns.size(); i++) {
                     std::string p = "col" + std::to_string(i) + "_";
-                    if (cfg.count(p + "ratio")) m_columns[i].ratio = std::clamp(readFloat(p + "ratio", m_columns[i].ratio), 0.1f, 0.9f);
-                    if (cfg.count(p + "width")) {
-                        const float w = readFloat(p + "width", m_columns[i].width);
-                        m_columns[i].width = (w < 0.0f) ? -1.0f : std::max(w, 50.0f);
-                    }
+                    if (cfg.count(p + "ratio")) m_columns[i].ratio = std::stof(cfg[p + "ratio"]);
+                    if (cfg.count(p + "width")) m_columns[i].width = std::stof(cfg[p + "width"]);
                 }
             }
 
             // Dynamic tabs
             if (cfg.count("tabCount")) {
-                const int tabCount = std::clamp(readInt("tabCount", 0), 0, 4096);
+                int tabCount = std::stoi(cfg["tabCount"]);
                 for (int i = 0; i < tabCount; i++) {
                     std::string p = "tab" + std::to_string(i) + "_";
                     if (!cfg.count(p + "id") || !cfg.count(p + "slotIndex")) continue;
 
-                    const int slotIndex = readInt(p + "slotIndex", 0);
-                    const int type = cfg.count(p + "type") ? readInt(p + "type", 0) : 0;
-                    // an unknown type would create a tab that can never render anything
-                    if (type < 0 || type > (int)DynamicTabType::Strings) continue;
+                    int slotIndex = std::stoi(cfg[p + "slotIndex"]);
+                    int type = cfg.count(p + "type") ? std::stoi(cfg[p + "type"]) : 0;
                     std::string panel = cfg.count(p + "panel") ? cfg[p + "panel"] : "";
 
                     CreateSlotTab((DynamicTabType)type, slotIndex, panel);
@@ -499,9 +473,9 @@ private:
                 toRemove.push_back(id);
             }
         }
-        // FIX (x1): route through RemoveTab() (recursion guard, see above).
         for (auto& id : toRemove) {
-            RemoveTab(id);
+            GUI.RemoveTab(id);
+            m_dynamicTabs.erase(id);
         }
     }
 };

@@ -1,8 +1,4 @@
 ﻿#include "stdafx.h"
-#ifdef MVP_NORMAL_FORM
-#include "ui_form.h"
-#include "ui_systemtab.h"
-#endif
 #include <windowsx.h>
 #include <commdlg.h>
 #include <d3d11.h>
@@ -293,10 +289,6 @@ static std::vector<DisLine> g_disLines, g_disPreBuffer;
 static u64 g_disPreBufferStart = 0, g_disPreBufferEnd = 0;
 static bool g_disPreBufferValid = false;
 static std::string g_disPreBufferInstanceId;
-// v9 (disasm lag): the last (instance, target) pair a pre-buffer build ran
-// for - the same target must never trigger the alignment scan again
-static bool g_disPreBufferBuilt = false;
-static u64 g_disPreBufferBuiltForTgt = 0;
 
 // Multi-selection in disasm
 static std::set<u64> g_selectedAddrs;
@@ -329,17 +321,6 @@ static void RenderNavEditsForInstance(InstanceInfo* inst);
 static void RenderNavSearchForInstance(InstanceInfo* inst);
 static void RenderHWBPForInstance(InstanceInfo* inst);
 static void RenderStringsForInstance(InstanceInfo* inst);
-
-// WORK THAT MUST NOT RUN WHILE AN IMGUI FRAME IS OPEN
-// Creating or removing an instance creates/removes tabs and invalidates the
-// InstanceInfo* pointers the tab renderers of THIS frame are still holding
-// (opening a file from a button inside a tab, or from Ctrl+O, ran the modal
-// file dialog and then created the tabs in the middle of a half-drawn frame).
-// That is what crashed the app right after "select a file, then drag Imports
-// next to Disasm". Queue such work here; the main loop runs it after
-// ImGui::Render(), i.e. between two frames.
-static std::vector<std::function<void()>> g_afterFrame;
-static void RunAfterFrame(std::function<void()> f) { g_afterFrame.push_back(std::move(f)); }
 
 
 // HELPERS
@@ -799,20 +780,6 @@ static void NavClearAll() {
 static void BuildDisasmPreBuffer(InstanceInfo* inst, u64 tgt, bool force = false) {
     if (!inst || !inst->loaded) return;
 
-    // v9 FIX (disasm eats a whole core at some addresses): in data regions
-    // (an import's IAT entry, for example) NO start offset of the backward
-    // alignment scan produces an instruction boundary exactly at the target,
-    // so the buffer never became valid and the full scan re-ran EVERY FRAME
-    // (measured at the PyRun_StringFlags IAT: ~1.4 s per frame, ~70 ms per
-    // scroll step). Remember the last build: the same target is served from
-    // the existing buffer, never rescanned. A memo hit on an invalidated
-    // buffer (jump away and back) is ignored so the rebuild still happens.
-    if (g_disPreBufferBuilt && g_disPreBufferInstanceId == inst->id &&
-        g_disPreBufferBuiltForTgt == tgt && (g_disPreBufferValid || !inst->mem.InRange(tgt)))
-        return;
-    g_disPreBufferBuilt = true;
-    g_disPreBufferBuiltForTgt = tgt;
-
     // Check if prebuffer is still valid for this instance
     if (!force && g_disPreBufferValid && g_disPreBufferInstanceId == inst->id && !g_disPreBuffer.empty()) {
         int ti = -1;
@@ -826,12 +793,8 @@ static void BuildDisasmPreBuffer(InstanceInfo* inst, u64 tgt, bool force = false
     u64 bsa = ss;
     int bti = -1;
 
-    // v9: fewer probes (48, not 200) and a right-sized window: enough lines
-    // past the target to prove ti >= 50, instead of a flat 3000 bytes. The
-    // old scan disassembled up to 600 KB per rebuild; this is ~50 KB.
-    u64 wend = tgt + 50 * 15;
-    for (u64 ts = ss; ts < tgt && ts < ss + 48; ts++) {
-        auto ls = inst->dis.DisasmRange(inst->mem, ts, wend);
+    for (u64 ts = ss; ts < tgt && ts < ss + 200; ts++) {
+        auto ls = inst->dis.DisasmRange(inst->mem, ts, ts + (g_disPreBufferLines + 100) * 15);
         int ti = -1;
         for (size_t i = 0; i < ls.size(); i++) {
             if (ls[i].addr == tgt) { ti = (int)i; break; }
@@ -847,21 +810,6 @@ static void BuildDisasmPreBuffer(InstanceInfo* inst, u64 tgt, bool force = false
             br = ls;
             bsa = ts;
             bti = ti;
-        }
-    }
-
-    if (br.empty()) {
-        // v9: no instruction boundary reaches the target (data region or
-        // undecodable run). Build FORWARD from the target itself so the
-        // buffer is valid and the frame loop stops rebuilding: the view
-        // starts at index 0 (no lookback), and scrolling up byte-steps via
-        // GetPreviousInstructionAddress exactly like before.
-        if (inst->mem.InRange(tgt)) {
-            br = inst->dis.DisasmRange(inst->mem, tgt, tgt + (u64)g_disPreBufferLines * 15);
-            if (!br.empty()) {
-                bsa = tgt;
-                bti = 0;
-            }
         }
     }
 
@@ -2711,7 +2659,7 @@ static void RenderFreeMemDlg() {
             ImGui::TextColored(ImVec4(0.5f, 1, 0.5f, 1), "Last allocation:");
             ImGui::Text("  Base: %s%llX", g_showHexPrefix ? "0x" : "", g_lastAllocatedAddr);
             ImGui::Text("  End:  %s%llX", g_showHexPrefix ? "0x" : "", g_lastAllocatedAddr + g_lastAllocatedSize - 1);
-            ImGui::Text("  Size: %llu bytes", (unsigned long long)g_lastAllocatedSize);
+            ImGui::Text("  Size: %zu bytes", g_lastAllocatedSize);
 
             if (ImGui::SmallButton("Go to Base")) {
                 inst->viewAddr = g_lastAllocatedAddr;
@@ -2761,9 +2709,6 @@ static void SaveConfig() {
     GUIMgr.SaveSession(f);
 
     f.close();
-#ifdef MVP_NORMAL_FORM
-    ui_form::FormShutdown();   // dock.ini otomatik kaydi
-#endif
     GUI.SaveLayout("layout.cfg");
 }
 
@@ -2789,49 +2734,23 @@ static void LoadConfig() {
     g_fonts.LoadConfig(cfg);
 
     try {
-        // FIX (startup crash): one unreadable number used to throw out of this
-        // block and silently skip everything after it. Worse, an unknown
-        // column type from config.cfg was used as an array index (name table,
-        // MIN_COL_WIDTH) and read out of bounds, so the app crashed on every
-        // start until config.cfg was deleted by hand. Values that do not
-        // parse keep their current value, the column type is limited to the
-        // known types, the width to the range the UI allows.
-        auto readInt = [](const std::map<std::string, std::string>& m, const std::string& key, int fallback) -> int {
-            try { size_t used = 0; const int v = std::stoi(m.at(key), &used); return used > 0 ? v : fallback; }
-            catch (...) { return fallback; }
-        };
-        auto readFloat = [](const std::map<std::string, std::string>& m, const std::string& key, float fallback) -> float {
-            try {
-                size_t used = 0;
-                const float v = std::stof(m.at(key), &used);
-                return (used > 0 && std::isfinite(v)) ? v : fallback;
-            }
-            catch (...) { return fallback; }
-        };
-
         if (cfg.count("showModuleNames")) g_showModuleNames = (cfg["showModuleNames"] == "1");
         if (cfg.count("showHexPrefix")) g_showHexPrefix = (cfg["showHexPrefix"] == "1");
-        if (cfg.count("hexBytesPerRow")) g_hexBytesPerRow = readInt(cfg, "hexBytesPerRow", g_hexBytesPerRow);
-        if (cfg.count("hexScrollMode")) g_hexScrollMode = readInt(cfg, "hexScrollMode", g_hexScrollMode);
-        if (cfg.count("hexViewType")) g_hexViewType = (HexViewType)std::clamp(readInt(cfg, "hexViewType", (int)g_hexViewType), 0, (int)HexViewType::Double);
+        if (cfg.count("hexBytesPerRow")) g_hexBytesPerRow = std::stoi(cfg["hexBytesPerRow"]);
+        if (cfg.count("hexScrollMode")) g_hexScrollMode = std::stoi(cfg["hexScrollMode"]);
+        if (cfg.count("hexViewType")) g_hexViewType = (HexViewType)std::stoi(cfg["hexViewType"]);
         if (cfg.count("hexAutoRowBytes")) g_hexAutoRowBytes = (cfg["hexAutoRowBytes"] == "1");
         if (cfg.count("useCustomBase")) g_useCustomBase = (cfg["useCustomBase"] == "1");
-        if (cfg.count("displayBase")) { try { g_displayBase = std::stoull(cfg["displayBase"]); } catch (...) {} }
-        if (cfg.count("disVisibleLines")) g_disVisibleLines = readInt(cfg, "disVisibleLines", g_disVisibleLines);
+        if (cfg.count("displayBase")) g_displayBase = std::stoull(cfg["displayBase"]);
+        if (cfg.count("disVisibleLines")) g_disVisibleLines = std::stoi(cfg["disVisibleLines"]);
 
         if (cfg.count("count")) {
-            const int count = readInt(cfg, "count", 0);
+            int count = std::stoi(cfg["count"]);
             if (count == (int)g_columnOrder.size()) {
                 for (int i = 0; i < count; i++) {
                     std::string p = "col" + std::to_string(i);
-                    if (cfg.count(p + "_type")) {
-                        const int t = std::clamp(readInt(cfg, p + "_type", (int)g_columnOrder[i].type), 0, (int)DisasmColumn::COUNT - 1);
-                        g_columnOrder[i].type = (DisasmColumn)t;
-                    }
-                    if (cfg.count(p + "_width")) {
-                        const int ti = (int)g_columnOrder[i].type;
-                        g_columnOrder[i].width = std::clamp(readFloat(cfg, p + "_width", g_columnOrder[i].width), MIN_COL_WIDTH[ti], 500.0f);
-                    }
+                    if (cfg.count(p + "_type")) g_columnOrder[i].type = (DisasmColumn)std::stoi(cfg[p + "_type"]);
+                    if (cfg.count(p + "_width")) g_columnOrder[i].width = std::stof(cfg[p + "_width"]);
                     if (cfg.count(p + "_visible")) g_columnOrder[i].visible = (cfg[p + "_visible"] == "1");
                     const char* names[] = { "Address","Bytes","Jump","Opcode","Comments" };
                     g_columnOrder[i].name = names[(int)g_columnOrder[i].type];
@@ -3161,7 +3080,7 @@ static void RenderSectionsForInstance(InstanceInfo* inst) {
 
     ImGui::Text("File: %s", inst->name.c_str());
     ImGui::Text("Base: 0x%llX | Size: 0x%llX | %s",
-        inst->mem.base, (unsigned long long)inst->mem.data.size(),
+        inst->mem.base, inst->mem.data.size(),
         inst->pe.is64 ? "64-bit" : "32-bit");
     ImGui::Separator();
 
@@ -3380,10 +3299,11 @@ static void RenderDisasmForInstance(InstanceInfo* inst) {
         ImGui::TextWrapped("Open a file or attach a process to view disassembly.");
         ImGui::Spacing();
         if (ImGui::Button("Open File...", ImVec2(120, 0))) {
-            // FIX (crash after file open): do not open the file from inside
-            // this button - the modal dialog plus instance/tab creation used
-            // to run while this very frame was half-drawn (g_afterFrame).
-            RunAfterFrame([] { DoOpen(); });
+            auto path = OpenFileDlg();
+            if (!path.empty()) {
+                std::string id = InstMgr.CreateFileInstance(path);
+                if (!id.empty()) Log("Loaded: %s", InstMgr.GetDisplayName(id).c_str());
+            }
         }
         ImGui::SameLine();
         if (ImGui::Button("Attach Process...", ImVec2(120, 0))) {
@@ -3429,13 +3349,8 @@ static void RenderDisasmForInstance(InstanceInfo* inst) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImGuiIO& io = ImGui::GetIO();
     ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-    // FIX (null-font crash): if the font files are missing, the Mono font is
-    // null and every CalcTextSizeA on it crashed. Fall back to the built-in
-    // font so the tab renders instead of taking the app down.
     ImFont* fn = GetDisasmFont();
-    if (!fn) fn = ImGui::GetFont();
     ImFont* fb = GetDisasmFontBold();
-    if (!fb) fb = ImGui::GetFont();
     float fs = GetDisasmFontSize();
 
     // Info bar
@@ -4046,10 +3961,7 @@ static void RenderHexDumpForInstance(InstanceInfo* inst) {
 
     ImVec2 reg = ImGui::GetContentRegionAvail();
     float sbw = 18, cw = reg.x - sbw - 4;
-    // FIX (null-font crash): same as the Disasm font - never dereference a
-    // font that failed to load.
     ImFont* ft = GetHexFont();
-    if (!ft) ft = ImGui::GetFont();
     float fs = GetHexFontSize();
 
     ImGui::PushAllowKeyboardFocus(false);
@@ -5083,7 +4995,6 @@ static void AutoCreateTabsForInstance(const std::string& instanceId) {
     }
 
     GUIMgr.CreateDefaultTabsForSlot(1);
-    FlightLog("default tabs created for slot 1\n");
     GUI.AddTabToPanel("left_bot", "log");
 
     Log("Created default tabs for first instance");
@@ -5162,15 +5073,9 @@ static void RenderInstanceManagerDialog() {
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Close Instance", "Del")) {
-                    // FIX (use-after-free): removing the instance here would
-                    // free the object this loop iteration (and possibly the
-                    // tab renderers of this frame) still use. Defer it.
-                    std::string rid = inst->id;
-                    RunAfterFrame([rid]() {
-                        InstMgr.RemoveInstance(rid);
-                        Log("Closed instance - remaining instances shifted to lower slots");
-                    });
+                    InstMgr.RemoveInstance(inst->id);
                     g_instanceManagerSelected = -1;
+                    Log("Closed instance - remaining instances shifted to lower slots");
                 }
                 ImGui::EndPopup();
             }
@@ -5185,7 +5090,7 @@ static void RenderInstanceManagerDialog() {
                 }
                 if (inst->loaded) {
                     ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1), "Base: 0x%llX", inst->mem.base);
-                    ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1), "Size: 0x%llX", (unsigned long long)inst->mem.data.size());
+                    ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1), "Size: 0x%llX", inst->mem.data.size());
                     ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1), "Imports: %zu DLLs", inst->pe.imps.size());
                     ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1), "%s", inst->pe.is64 ? "64-bit" : "32-bit");
                 }
@@ -5202,8 +5107,7 @@ static void RenderInstanceManagerDialog() {
         if (ImGui::Button("Close Selected", ImVec2(120, 0))) {
             if (g_instanceManagerSelected >= 0 && g_instanceManagerSelected < (int)instances.size()) {
                 std::string id = instances[g_instanceManagerSelected]->id;
-                // FIX (use-after-free): deferred, like "Close Instance" above.
-                RunAfterFrame([id]() { InstMgr.RemoveInstance(id); });
+                InstMgr.RemoveInstance(id);
                 g_instanceManagerSelected = -1;
             }
         }
@@ -5439,11 +5343,22 @@ static void RenderNewInstanceDialog() {
 
         if (g_newInstanceType == 0) {
             if (ImGui::Button("Browse...", ImVec2(-1, 0))) {
-                // FIX (crash after file open): same as the Open File... button
-                // in the Disasm tab - the instance (and its tabs) must be
-                // created after this frame, not inside it (g_afterFrame).
-                // DoOpen logs success or the failing step itself.
-                RunAfterFrame([] { DoOpen(); });
+                auto path = OpenFileDlg();
+                if (!path.empty()) {
+                    std::string id = InstMgr.CreateFileInstance(path);
+                    if (!id.empty()) {
+                        InstanceInfo* inst = InstMgr.GetInstance(id);
+                        if (inst) {
+                            NavPushDisasm(inst->viewAddr, "Entry Point", inst);
+                            NavPushHex(inst->hexAddr, "Base", inst);
+                        }
+                        Log("Created instance %s: %s", id.c_str(), InstMgr.GetDisplayName(id).c_str());
+                        g_newInstanceDlgOpen = false;
+                    }
+                    else {
+                        Log("Failed to load file");
+                    }
+                }
             }
         }
         else {
@@ -5455,15 +5370,11 @@ static void RenderNewInstanceDialog() {
             if (ImGui::Button("Attach", ImVec2(-1, 0))) {
                 DWORD pid = (DWORD)atoi(g_newInstancePidBuf);
                 if (pid > 0) {
-                    // FIX (crash after attach): same reason - deferred.
-                    DWORD pid_ = pid;
-                    RunAfterFrame([pid_]() {
-                        std::string id = InstMgr.CreateProcessInstance(pid_);
-                        if (!id.empty()) {
-                            Log("Created process instance %s: pid:%lu", id.c_str(), pid_);
-                            g_newInstanceDlgOpen = false;
-                        }
-                    });
+                    std::string id = InstMgr.CreateProcessInstance(pid);
+                    if (!id.empty()) {
+                        Log("Created process instance %s: pid:%lu", id.c_str(), pid);
+                        g_newInstanceDlgOpen = false;
+                    }
                 }
             }
         }
@@ -5541,25 +5452,8 @@ static void RenderSaveSelectDialog() {
 static void DoOpen() {
     auto path = OpenFileDlg();
     if (!path.empty()) {
-        FlightLog("open file requested\n");
-        // x10-duzeltme-6: ayni exe zaten aciksa YENI kopye acma — mevcut
-        // ornegine odaklan ("ayni exe icin 2 disasm" sikayetinin cozumu)
-        std::string already = InstMgr.FindByPath(path);
-        if (!already.empty()) {
-            InstanceInfo* inst = InstMgr.GetInstance(already);
-            if (inst) {
-                NavPushDisasm(inst->viewAddr, "Entry Point", inst);
-                NavPushHex(inst->hexAddr, "Base", inst);
-                SetPanelFocus(FOCUS_DISASM, inst);
-                Log("Already open: %s (existing instance focused)",
-                    InstMgr.GetDisplayName(already).c_str());
-            }
-            return;
-        }
         std::string id = InstMgr.CreateFileInstance(path);
         if (!id.empty()) {
-            FlightLog("file loaded: %s (instance %s)\n",
-                InstMgr.GetDisplayName(id).c_str(), id.c_str());
             InstanceInfo* inst = InstMgr.GetInstance(id);
             if (inst) {
                 NavPushDisasm(inst->viewAddr, "Entry Point", inst);
@@ -5568,16 +5462,9 @@ static void DoOpen() {
             }
             Log("Loaded: %s", InstMgr.GetDisplayName(id).c_str());
             SetPanelFocus(FOCUS_DISASM, inst);
-            // x11: kabuga haber ver — recents listesi + FirstLook'dan SimRevWorld'e gec
-            sys::SysNotifyProjectOpened(std::string(path.begin(), path.end()),
-                InstMgr.GetDisplayName(id));
         }
         else {
-            // FIX: show the exact failing step (read/parse PE, memory image,
-            // or disassembler init) instead of a generic message.
-            const std::string& why = InstMgr.lastLoadError;
-            Log("Failed to load file%s%s",
-                why.empty() ? "" : " - ", why.empty() ? "" : why.c_str());
+            Log("Failed to load file");
         }
     }
 }
@@ -5732,18 +5619,6 @@ static void Setup() {
         GUIMgr.RemoveTab(tabId);
     };
 
-    // FIX (x1-class): keep GUIManager's DynamicTab.panelId in sync when a tab
-    // is moved by drag&drop / floating. Stale panel ids made RemovePanelColumn
-    // relocate tabs into removed panels and made session save/load disagree
-    // with the real layout, which eventually crashed when a restored tab was
-    // docked next to Disasm (dead panel id lookup).
-    GUI.OnTabPanelChanged = [](const std::string& tabId, const std::string& newPanelId) {
-        FlightLog("tab %s -> panel %s\n", tabId.c_str(), newPanelId.c_str());
-        if (DynamicTab* dt = GUIMgr.GetTab(tabId)) {
-            dt->panelId = newPanelId;
-        }
-    };
-
     // Log tab (instance-bağımsız)
     GUI.CreateTab("log", "Log", RenderLogTab);
 
@@ -5762,14 +5637,12 @@ static void Setup() {
 
     // AUTO-TAB CALLBACK - Sadece ilk instance için
     InstMgr.OnInstanceCreated = [](const std::string& id) {
-        FlightLog("instance created: %s\n", id.c_str());
         AutoCreateTabsForInstance(id);
 
         // Enhanced imports için
         InstanceInfo* inst = InstMgr.GetInstance(id);
         if (inst) {
             ImportParser::EnhanceInstance(inst);
-            FlightLog("imports enhanced for %s\n", id.c_str());
         }
     };
 
@@ -5964,103 +5837,6 @@ static void Setup() {
     Log("Tabs auto-shift when instances are removed");
     Log("Ctrl+O: Open | Ctrl+N: Attach | Ctrl+T: Add Tabs | Ctrl+I: Instances");
     Log("Ctrl+J: Code Injection | Ctrl+Alt+A: Allocate Memory");
-
-#ifdef MVP_NORMAL_FORM
-    // === v11 (x10): AGAC TABANLI FORM MOTORU (NormalForm) =====================
-    // Mevcut cekirdek (disasm/hex/imports render'lari, kisayollar, diyaloglar)
-    // aynen durur; panel yerlesimi ve sekme yonetimi yeni motora gecer.
-    {
-        using namespace ui_form;
-        int formVariant = 0;
-#ifdef MVP_FORM_VARIANT
-        formVariant = MVP_FORM_VARIANT;
-#endif
-        ui_form::g_ctx.getInstanceForSlot = [](int slot) -> InstanceInfo* {
-            return GUIMgr.GetInstanceForSlot(slot);
-        };
-        ui_form::g_ctx.openFile = [] { RunAfterFrame([] { DoOpen(); }); };
-        ui_form::g_ctx.attachProcess = [] { g_newInstanceDlgOpen = true; };
-        ui_form::g_ctx.quit = [] { GUI.RequestClose(); };
-
-        // gercek icerik cizicileri (aynı motorun gorunum kayitlari)
-        FormRegisterView("imports", "Imports", ImportParser::RenderImportsForInstance);
-        FormRegisterView("sections", "Sections", RenderSectionsForInstance);
-        FormRegisterView("disasm", "Disasm", RenderDisasmForInstance);
-        FormRegisterView("hexdump", "HexDump", RenderHexDumpForInstance);
-        FormRegisterView("navdis", "NavDis", RenderNavDisasmForInstance);
-        FormRegisterView("navhex", "NavHex", RenderNavHexForInstance);
-        FormRegisterView("navedit", "Edits", RenderNavEditsForInstance);
-        FormRegisterView("navsearch", "Search", RenderNavSearchForInstance);
-        FormRegisterView("hwbp", "HWBP", RenderHWBPForInstance);
-        FormRegisterView("strings", "Strings", RenderStringsForInstance);
-        FormRegisterView("log", "Log", [](InstanceInfo*) { RenderLogTab(); });
-
-        FormInit(formVariant);
-
-        // ornek olaylari: eski kayit defteri calismaya devam eder,
-        // form motoru kendi sekmelerini de olusturur/kapar
-        auto legacyCreated = InstMgr.OnInstanceCreated;
-        InstMgr.OnInstanceCreated = [legacyCreated](const std::string& id) {
-            if (legacyCreated) legacyCreated(id);
-            FormOnInstanceCreated(GetSlotForInstance(id));
-        };
-        auto legacyRemoved = InstMgr.OnInstanceRemoved;
-        InstMgr.OnInstanceRemoved = [legacyRemoved](const std::string& id) {
-            if (legacyRemoved) legacyRemoved(id);
-            FormOnInstanceRemoved(GetSlotForInstance(id));
-        };
-
-        // ---- x11: YeniNesil kabugu (SystemTab: FirstLook/SimRevWorld/Resources)
-        sys::SysCtx sctx;
-        sctx.openFile       = [] { RunAfterFrame([] { DoOpen(); }); };
-        sctx.attachProcess  = [] { g_newInstanceDlgOpen = true; };
-        sctx.saveFile       = [] { RunAfterFrame([] { DoSave(); }); };
-        sctx.listInstances  = [] {
-            std::vector<sys::InstBrief> v;
-            auto ids = InstMgr.GetIds();
-            for (size_t i = 0; i < ids.size(); i++) {
-                InstanceInfo* in = InstMgr.GetInstance(ids[i]);
-                if (!in) continue;
-                sys::InstBrief b;
-                b.slot = GetSlotForInstance(ids[i]);
-                b.name = in->name.empty() ? InstMgr.GetDisplayName(ids[i]) : in->name;
-                b.loaded = in->loaded;
-                v.push_back(b);
-            }
-            return v;
-        };
-        sctx.selectInstance = [](int slot) {
-            auto ids = InstMgr.GetIds();
-            for (auto& id : ids)
-                if (GetSlotForInstance(id) == slot) { InstMgr.SetActiveInstance(id); break; }
-        };
-        sctx.removeInstance = [](int slot) {
-            auto ids = InstMgr.GetIds();
-            for (auto& id : ids)
-                if (GetSlotForInstance(id) == slot) {
-                    std::string rid = id;
-                    RunAfterFrame([rid]() { InstMgr.RemoveInstance(rid); });
-                    break;
-                }
-        };
-        sctx.gotoAddress = [](const char* q) {
-            // hex adres dogrudan disasm'a; degilse mevcut arama diyaloğu
-            if (!q || !*q) return;
-            const char* p = q;
-            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
-            bool hex = true;
-            for (const char* c = p; *c; c++)
-                if (!isxdigit((unsigned char)*c)) { hex = false; break; }
-            if (hex && *p) {
-                unsigned long long a = strtoull(p, nullptr, 16);
-                InstanceInfo* in = InstMgr.GetActiveInstance();
-                if (in && in->loaded) { NavPushDisasm(a, "Arama", in); return; }
-            }
-            g_gotoOpen = true;        // adres/simge girisi icin mevcut Git diyaloğu
-        };
-        sys::SystemTabInit(sctx);
-    }
-#endif
 }
 
 
@@ -6071,9 +5847,7 @@ static void HandleGlobalShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
 
     // Global shortcuts - work regardless of which panel is focused
-    // FIX (crash after file open): Ctrl+O also ran the modal dialog and the
-    // instance/tab creation inside the open frame; defer like the buttons.
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O, false)) RunAfterFrame([] { DoOpen(); });
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O, false)) DoOpen();
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_N, false)) g_newInstanceDlgOpen = true;
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) DoSave();
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false)) DoGoto();
@@ -6099,223 +5873,7 @@ static void HandleGlobalShortcuts() {
 
 // MAIN
 
-// ---------------------------------------------------------------------------
-// Crash diagnostics v7.
-//
-// What the v6 logs showed: read access violations INSIDE a system DLL (a
-// string-length-scan function - the two faulting PCs were 0x28 bytes apart)
-// on heap pointers: one unaligned (0x00D4F343), one exactly page-aligned
-// (0x00208000, a scan that reached an unmapped page). The x86 -O1 build has
-// no frame pointers, so the v6 stack walk caught one frame only and could
-// not name the caller. v7 records everything needed to pinpoint it:
-//   - a vectored exception handler (runs FIRST, x86 and x64 alike): the
-//     module NAME of the faulting address, registers, the instruction bytes
-//     at the faulting EIP, an EBP-chain walk from the exception CONTEXT, a
-//     raw stack scan annotated with module names (module+offset = function
-//     on the developer side), and the flight recorder (which tab/panel was
-//     being rendered, what the app did last);
-//   - IM_ASSERT / std::terminate / abort keep writing the same file.
-#include <csignal>
-static bool g_crashLogged = false;
-
-static void ModuleOf(void* a, char* out, size_t n) {
-    HMODULE m = nullptr;
-    if (a && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m) && m) {
-        char p[MAX_PATH] = { 0 };
-        GetModuleFileNameA(m, p, MAX_PATH);
-        const char* b = strrchr(p, '\\');
-        snprintf(out, n, "%s+0x%llX", b ? b + 1 : p,
-            (unsigned long long)((char*)a - (char*)m));
-    }
-    else snprintf(out, n, "0x%p", a);
-}
-
-// VirtualQuery-probed read: the crash log must never fault itself.
-static size_t SafeRead(const void* src, void* dst, size_t n) {
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!src || VirtualQuery(src, &mbi, sizeof(mbi)) != sizeof(mbi)) return 0;
-    if (mbi.State != MEM_COMMIT) return 0;
-    size_t avail = (size_t)((char*)mbi.BaseAddress + mbi.RegionSize - (const char*)src);
-    if (n > avail) n = avail;
-    memcpy(dst, src, n);
-    return n;
-}
-
-static void WriteCrashLog(const char* kind, const char* detail, EXCEPTION_POINTERS* ep = nullptr) {
-    char path[MAX_PATH] = { 0 };
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    if (char* s = strrchr(path, '\\')) *(s + 1) = 0;
-    else *path = 0;
-    strcat(path, "crash_log.txt");
-
-    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-
-    char b[8192];
-    int n = 0;
-    n += snprintf(b + n, sizeof(b) - (size_t)n,
-        "MVPimguiForm crash log (v9)\nkind: %s\n%s\n", kind, detail ? detail : "");
-    if (ep && ep->ExceptionRecord) {
-        const EXCEPTION_RECORD* er = ep->ExceptionRecord;
-        char mod[96];
-        ModuleOf(er->ExceptionAddress, mod, sizeof(mod));
-        n += snprintf(b + n, sizeof(b) - (size_t)n, "exception 0x%08lX at %s\n",
-            (unsigned long)er->ExceptionCode, mod);
-        if (er->ExceptionCode == 0xC0000005 && er->NumberParameters >= 2) {
-            const char* kd = er->ExceptionInformation[0] == 8 ? "execute"
-                : (er->ExceptionInformation[0] ? "write to" : "read from");
-            n += snprintf(b + n, sizeof(b) - (size_t)n, "access violation: %s 0x%p\n",
-                kd, (void*)er->ExceptionInformation[1]);
-        }
-    }
-    if (ep && ep->ContextRecord) {
-        CONTEXT* c = ep->ContextRecord;
-#if defined(__x86_64__) || defined(_M_X64)
-        n += snprintf(b + n, sizeof(b) - (size_t)n,
-            "regs: rip=%p rsp=%p rbp=%p rax=%p rcx=%p rdx=%p r8=%p r9=%p\n",
-            (void*)c->Rip, (void*)c->Rsp, (void*)c->Rbp, (void*)c->Rax,
-            (void*)c->Rcx, (void*)c->Rdx, (void*)c->R8, (void*)c->R9);
-        const void* ip = (const void*)c->Rip;
-        const void* sp = (const void*)c->Rsp;
-        const void* bp = (const void*)c->Rbp;
-#else
-        n += snprintf(b + n, sizeof(b) - (size_t)n,
-            "regs: eip=%p esp=%p ebp=%p eax=%p ebx=%p ecx=%p edx=%p esi=%p edi=%p\n",
-            (void*)c->Eip, (void*)c->Esp, (void*)c->Ebp, (void*)c->Eax,
-            (void*)c->Ebx, (void*)c->Ecx, (void*)c->Edx, (void*)c->Esi, (void*)c->Edi);
-        const void* ip = (const void*)c->Eip;
-        const void* sp = (const void*)c->Esp;
-        const void* bp = (const void*)c->Ebp;
-#endif
-        u8 ib[16] = {};
-        size_t got = SafeRead(ip, ib, sizeof(ib));
-        n += snprintf(b + n, sizeof(b) - (size_t)n, "code at faulting eip (%zu bytes):", got);
-        for (size_t i = 0; i < got; i++) n += snprintf(b + n, sizeof(b) - (size_t)n, " %02X", ib[i]);
-        n += snprintf(b + n, sizeof(b) - (size_t)n, "\n");
-
-        // frame-pointer chain from the exception context; x86 -O1 builds
-        // often lack frame pointers, so the stack scan below is the real net
-        uintptr_t fp = (uintptr_t)bp;
-        n += snprintf(b + n, sizeof(b) - (size_t)n, "ebp chain:\n");
-        for (int i = 0; i < 24 && n < (int)sizeof(b) - 160; i++) {
-            uintptr_t v[2] = {};
-            if (SafeRead((void*)fp, v, sizeof(v)) != sizeof(v)) break;
-            char mod[96];
-            ModuleOf((void*)v[1], mod, sizeof(mod));
-            n += snprintf(b + n, sizeof(b) - (size_t)n, "  %02d  %s\n", i, mod);
-            if (v[0] <= fp || v[0] > fp + 0x200000) break;
-            fp = v[0];
-        }
-
-        // raw stack words that point into a module: module+offset resolves to
-        // a function name on the developer side, so this recovers the call
-        // chain even without frame pointers. v8: scan 256 words (the app's
-        // return address sits ~500 bytes deep, past the CRT frames) and list
-        // the exe's own frames first - those name the crashing source line.
-        n += snprintf(b + n, sizeof(b) - (size_t)n, "stack scan 256 words (exe frames first):\n");
-        uintptr_t w[256] = {};
-        size_t ws = SafeRead(sp, w, sizeof(w));
-        int shown = 0;
-        for (int pass = 0; pass < 2 && shown < 80; pass++) {
-            for (size_t i = 0; i < ws / sizeof(uintptr_t) && shown < 80; i++) {
-                if (!w[i]) continue;
-                char mod[96];
-                ModuleOf((void*)w[i], mod, sizeof(mod));
-                if (!strstr(mod, "+0x")) continue;
-                bool isExe = strstr(mod, "MVPimguiForm") != nullptr;
-                if ((pass == 0) != isExe) continue;      // pass 0: exe only
-                n += snprintf(b + n, sizeof(b) - (size_t)n, "  [esp+%03zu] 0x%0*llX  %s\n",
-                    i * sizeof(uintptr_t), (int)(sizeof(uintptr_t) * 2),
-                    (unsigned long long)w[i], mod);
-                shown++;
-                if (n >= (int)sizeof(b) - 200) break;
-            }
-        }
-
-        // v8: any printf format strings referenced on the stack - the crashing
-        // call's format is among them, which pins the source line even when
-        // the return address is ambiguous
-        n += snprintf(b + n, sizeof(b) - (size_t)n, "format strings found on the stack:\n");
-        int fmts = 0;
-        for (size_t i = 0; i < ws / sizeof(uintptr_t) && fmts < 12 && n < (int)sizeof(b) - 240; i++) {
-            if (!w[i]) continue;
-            char mod[96];
-            ModuleOf((void*)w[i], mod, sizeof(mod));
-            if (!strstr(mod, "MVPimguiForm")) continue;  // only our .rdata strings
-            char cand[96] = {};
-            size_t got = SafeRead((void*)w[i], cand, sizeof(cand) - 1);
-            if (!got) continue;
-            cand[got] = 0;
-            if (!strchr(cand, '%') || !isprint((unsigned char)cand[0])) continue;
-            for (char* c = cand; *c; c++) if (!isprint((unsigned char)*c)) { *c = 0; break; }
-            if (strlen(cand) < 3) continue;
-            n += snprintf(b + n, sizeof(b) - (size_t)n, "  [esp+%03zu] \"%s\"\n", i * sizeof(uintptr_t), cand);
-            fmts++;
-        }
-    }
-
-    // flight recorder: what the app did last and what was being rendered
-    n += snprintf(b + n, sizeof(b) - (size_t)n, "last renderer: %s\nflight recorder:\n%s\n",
-        g_flightWhere, g_flight);
-
-    DWORD wr = 0;
-    WriteFile(f, b, (DWORD)n, &wr, nullptr);
-    CloseHandle(f);
-}
-
-// The IM_ASSERT sink (see ImGui/imconfig.h). Writes the log, then shows the
-// exact assert so the crash can be reported without a debugger.
-extern "C" void MVPImGuiAssertFail(const char* expr, const char* file, int line) {
-    char detail[512];
-    snprintf(detail, sizeof(detail), "ImGui assert failed:\n  %s\n  %s:%d", expr, file, line);
-    g_crashLogged = true;                       // one report is enough
-    WriteCrashLog("IM_ASSERT", detail);
-    char msg[1024];
-    snprintf(msg, sizeof(msg),
-        "MVPimguiForm v9 - ImGui assert:\n\n%s\n\nDetay crash_log.txt dosyasina yazildi.\nBu mesaji ve o dosyayi gonderin.", detail);
-    MessageBoxA(nullptr, msg, "MVPimguiForm assert", MB_OK | MB_ICONERROR);
-    _exit(3);
-}
-
-static void MVPAbortReport(const char* kind) {
-    g_crashLogged = true;
-    WriteCrashLog(kind, "abort()/std::terminate: uncaught C++ exception or explicit abort");
-    MessageBoxA(nullptr,
-        "MVPimguiForm v9 - beklenmeyen kapanis (abort/terminate).\n\nDetay crash_log.txt dosyasina yazildi.\nBu mesaji ve o dosyayi gonderin.",
-        "MVPimguiForm crash", MB_OK | MB_ICONERROR);
-    _exit(4);
-}
-
-static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep) {
-    if (!g_crashLogged) { g_crashLogged = true; WriteCrashLog("unhandled exception", "", ep); }
-    return EXCEPTION_CONTINUE_SEARCH;   // Windows still shows its own dialog
-}
-
-// v7: runs FIRST on every exception, on x86 and x64 alike. C++ exceptions
-// (0xE06D7EF3) may still be caught by the app, so only the fatal kinds are
-// logged; the normal exception flow is untouched either way.
-static LONG WINAPI VehHandler(EXCEPTION_POINTERS* ep) {
-    if (!g_crashLogged && ep && ep->ExceptionRecord) {
-        DWORD c = ep->ExceptionRecord->ExceptionCode;
-        if (c == 0xC0000005 || c == 0xC000001D || c == 0xC00000FD ||
-            c == 0xC0000409 || c == 0xC0000017 || c == 0xC0000096) {
-            g_crashLogged = true;
-            WriteCrashLog("VEH first-chance (fatal)", "", ep);
-        }
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
-static void CrashTerminateHandler() { MVPAbortReport("std::terminate"); }
-static void CrashAbortHandler(int) { MVPAbortReport("abort/SIGABRT"); }
-
 int WINAPI wWinMain(HINSTANCE hI, HINSTANCE, LPWSTR, int) {
-    AddVectoredExceptionHandler(1, VehHandler);   // v7: first, on every exception
-    SetUnhandledExceptionFilter(CrashHandler);
-    FlightLog("app start (v9)\n");
-    std::set_terminate(CrashTerminateHandler);
-    std::signal(SIGABRT, CrashAbortHandler);
     WNDCLASSEXA wc = { sizeof(wc),CS_CLASSDC,WndProc,0,0,hI,0,LoadCursor(0,IDC_ARROW),0,0,"MVP",0 };
     RegisterClassExA(&wc);
     int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
@@ -6350,11 +5908,7 @@ int WINAPI wWinMain(HINSTANCE hI, HINSTANCE, LPWSTR, int) {
         // Process focus transfer requests
         ProcessFocusRequests();
 
-#ifdef MVP_NORMAL_FORM
-        sys::SystemTabFrame();
-#else
         GUI.RenderFullFrame();
-#endif
         HandleGlobalShortcuts();
 
         // Dialoglar
@@ -6382,15 +5936,6 @@ int WINAPI wWinMain(HINSTANCE hI, HINSTANCE, LPWSTR, int) {
         g_ctx->ClearRenderTargetView(g_rtv, cl);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         g_swap->Present(1, 0);
-
-        // FIX (crash after file open / attach / close instance): run the
-        // deferred instance and tab changes here - the frame is closed, no
-        // renderer holds a pointer into them any more.
-        if (!g_afterFrame.empty()) {
-            std::vector<std::function<void()>> run = std::move(g_afterFrame);
-            g_afterFrame.clear();
-            for (auto& f : run) f();
-        }
     }
 
     GUI.SaveLayout("layout.cfg");

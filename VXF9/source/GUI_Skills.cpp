@@ -73,13 +73,8 @@ void GUISkills::Shutdown() {
     m_toolbar.clear();
     m_pending.clear();
     m_splitterDrag.clear();
-    m_splitterLastX.clear();
     m_tabZoom.clear();
-    m_tabPressId.clear();
-    m_tabPressPanelId.clear();
-    m_tabPressIndex = -1;
     m_columns.clear();
-    m_fitColumns = false;
     m_init = false;
 }
 
@@ -90,15 +85,6 @@ bool GUISkills::BeginFrame() {
     ApplyTheme();
     m_hoverPanelId.clear();
     m_hoverDropIndex = -1;
-
-    // FIX (stray tab drag): the press that may start a tab drag only counts
-    // while the button is held. It used to be remembered for good, so holding
-    // the button on a splitter or in a tab's content and sliding over a tab bar
-    // started dragging whatever tab happened to be under the cursor.
-    if (!ImGui::IsMouseDown(0)) {
-        m_tabPressId.clear();
-        m_tabPressPanelId.clear();
-    }
     return true;
 }
 
@@ -343,20 +329,6 @@ void GUISkills::CreatePanel(PanelSlot slot, const std::vector<std::string>& tabI
 }
 
 void GUISkills::CreatePanel(const std::string& customId, const std::vector<std::string>& tabIds) {
-    // FIX: an existing panel keeps its tabs. The old assignment replaced the
-    // whole entry, which dropped the tabs of a panel that was created a second
-    // time (Setup() re-creates the panels Init() already made).
-    auto it = m_panels.find(customId);
-    if (it != m_panels.end()) {
-        PanelInfo& p = it->second;
-        for (const auto& tabId : tabIds)
-            if (std::find(p.tabIds.begin(), p.tabIds.end(), tabId) == p.tabIds.end())
-                p.tabIds.push_back(tabId);
-        if (!p.tabIds.empty() && std::find(p.tabIds.begin(), p.tabIds.end(), p.activeTab) == p.tabIds.end())
-            p.activeTab = p.tabIds[0];
-        return;
-    }
-
     PanelInfo p;
     p.id = customId;
     p.tabIds = tabIds;
@@ -417,9 +389,6 @@ void GUISkills::AddTabToPanel(const std::string& panelId, const std::string& tab
         if (p->activeTab.empty() || std::find(p->tabIds.begin(), p->tabIds.end(), p->activeTab) == p->tabIds.end()) {
             p->activeTab = tabId;
         }
-        // FIX (x1-class): keep external bookkeeping in sync when the tab
-        // actually moved panels (not when it was already here).
-        if (!alreadyHere && OnTabPanelChanged) OnTabPanelChanged(tabId, panelId);
     }
 }
 
@@ -607,23 +576,21 @@ void GUISkills::CalculatePanelPositions() {
     if (numCols == 0) return;
     if (contentH <= 0) return;
 
-    // Width math lives in PanelLayout.h - the same code tests/panel_layout_test.cpp runs.
-    float w[kMaxColumns];
-    const int n = CollectWidths(w);
-    PanelLayout::Params lp = ColumnParams();
+    float totalFixed = pad * 2 + splitterW * (numCols - 1);
+    int flexCount = 0;
 
-    // A loaded layout is fitted to the real window once, on the first frame
-    // that knows the window size (LoadLayout runs before the first frame).
-    if (m_fitColumns && m_winSize.x >= 600.0f) {
-        m_fitColumns = false;
-        PanelLayout::FitToWindow(w, n, lp);
-        StoreWidths(w, n);
+    for (auto& col : m_columns) {
+        if (col.width < 0) flexCount++;
+        else totalFixed += col.width;
     }
 
+    float flexW = (flexCount > 0) ? (m_winSize.x - totalFixed) / flexCount : 0;
+    flexW = std::max(flexW, m_layout.minPanelW);
+
     float x = pad;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < numCols; i++) {
         auto& col = m_columns[i];
-        float colW = PanelLayout::Effective(w, n, i, lp);
+        float colW = (col.width < 0) ? flexW : col.width;
 
         float topH = contentH * col.ratio;
         float botH = contentH - topH - splitterW;
@@ -639,16 +606,6 @@ void GUISkills::CalculatePanelPositions() {
         }
 
         x += colW + splitterW;
-    }
-
-    // FIX: a panel no column lays out has no place on screen. It used to keep
-    // its default 200x200 rectangle and was drawn over the title bar in the
-    // top-left corner (panels a session file with extra columns adds).
-    for (auto& [id, panel] : m_panels) {
-        bool inColumn = false;
-        for (int i = 0; i < n && !inColumn; i++)
-            inColumn = (id == m_columns[i].topPanelId || id == m_columns[i].botPanelId);
-        if (!inColumn) panel.size = ImVec2(0, 0);
     }
 
     if (!m_columns.empty() && m_columns[0].width > 0) m_layout.leftW = m_columns[0].width;
@@ -697,6 +654,7 @@ void GUISkills::RenderSplitters() {
     float pad = m_layout.padding;
     float contentH = m_winSize.y - headerH - pad * 2;
     float contentY = headerH + pad;
+    float splitterW = m_layout.splitterSize;
 
     int numCols = (int)m_columns.size();
     if (numCols == 0) return;
@@ -715,24 +673,20 @@ void GUISkills::RenderSplitters() {
         RenderHSplitter(hid, x, w, y, contentH, 0.1f, 0.9f, col.ratio);
     }
 
-    float cw[kMaxColumns];
-    const int n = CollectWidths(cw);
-    PanelLayout::Params lp = ColumnParams();
+    for (int i = 0; i < numCols - 1; i++) {
+        auto& col = m_columns[i];
+        PanelInfo* pTop = FindPanel(col.topPanelId);
+        if (!pTop) continue;
 
-    for (int i = 0; i < n - 1; i++) {
+        float x = pTop->pos.x + pTop->size.x;
+
         char vid[32];
         sprintf(vid, "vsplit_%d", i);
 
-        // FIX (x2): the splitter between the centre and the right panel used to
-        // resize the CENTRE column against a hard clamp (40% of the window, and
-        // in the previous build 50px). Its flex width was written as a fixed
-        // width on the first touch and then clamped, so the right panel jumped
-        // to the middle at once and could only be dragged one way.
-        // The math now lives in PanelLayout::DragSplitter: a drag never turns
-        // the flex centre into a fixed column and resizes the fixed column
-        // next to the splitter, so the boundary follows the mouse both ways.
-        float x = PanelLayout::SplitterX(cw, n, i, lp);
-        RenderVSplitter(vid, x, contentY, contentH, i);
+        float minW = m_layout.minPanelW;
+        float maxW = m_winSize.x * 0.4f;
+
+        RenderVSplitter(vid, x, contentY, contentH, minW, maxW, m_columns[i].width, false);
     }
 
     if (!m_columns.empty() && m_columns[0].width > 0) m_layout.leftW = m_columns[0].width;
@@ -761,82 +715,43 @@ void GUISkills::RenderHSplitter(const char* id, float x, float w, float y, float
     }
 }
 
-void GUISkills::RenderVSplitter(const char* id, float x, float y, float h, int colIndex) {
+void GUISkills::RenderVSplitter(const char* id, float x, float y, float h, float minW, float maxW, float& width, bool invert) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 smin(x, y), smax(x + 8, y + h);
 
     bool hov = ImGui::IsMouseHoveringRect(smin, smax);
     bool& drag = m_splitterDrag[id];
-    float& lastX = m_splitterLastX[id];
 
     ImU32 col = ToCol(drag ? m_theme.splitterActive : (hov ? m_theme.splitterHover : m_theme.splitter));
     dl->AddRectFilled(ImVec2(x + 3, smin.y), ImVec2(x + 5, smax.y), col);
 
     if (hov || drag) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-
-    // FIX (x2): the drag is tracked incrementally. The click frame only
-    // records where the mouse is - it applies no movement, so touching the
-    // splitter can never jump - and every frame while the button is held
-    // hands PanelLayout::DragSplitter the mouse movement since the previous
-    // frame. (Asking for "mouse minus boundary" every frame instead repeated
-    // the part of the movement the boundary could not follow.)
-    if (hov && ImGui::IsMouseClicked(0)) {
-        drag = true;
-        lastX = ImGui::GetMousePos().x;
-    }
+    if (hov && ImGui::IsMouseClicked(0)) drag = true;
     if (drag) {
         if (ImGui::IsMouseDown(0)) {
-            float mx = ImGui::GetMousePos().x;
-            // Outside the window there is nothing to apply; when the mouse
-            // comes back the first frame is skipped again (no jump).
-            const bool valid = (mx > -1.0e30f) && (lastX > -1.0e30f);
-            if (valid) ApplyColumnDrag(colIndex, mx - lastX);
-            lastX = mx;
+            float delta = ImGui::GetIO().MouseDelta.x;
+            if (invert) delta = -delta;
+
+            // FIX (resize bug): when a flex column (width < 0) is dragged, it must
+            // first materialize its current on-screen width into the stored width,
+            // otherwise the clamp below snaps it to minPanelW and the column "jumps".
+            if (width < 0) {
+                for (auto& c : m_columns) {
+                    if (c.width < 0) {
+                        PanelInfo* p = FindPanel(c.topPanelId);
+                        if (p) {
+                            width = p->size.x;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            width += delta;
+            width = std::clamp(width, minW, maxW);
         }
         else drag = false;
     }
-}
-
-// --- Column width plumbing for PanelLayout.h ---
-
-int GUISkills::CollectWidths(float* w) const {
-    const int n = (int)std::min<size_t>(m_columns.size(), (size_t)kMaxColumns);
-    for (int i = 0; i < n; i++) w[i] = m_columns[i].width;
-    return n;
-}
-
-void GUISkills::StoreWidths(const float* w, int n) {
-    if (n > (int)m_columns.size()) n = (int)m_columns.size();
-    for (int i = 0; i < n; i++) m_columns[i].width = w[i];
-}
-
-PanelLayout::Params GUISkills::ColumnParams() const {
-    PanelLayout::Params lp;
-    lp.winW = m_winSize.x;
-    lp.pad = m_layout.padding;
-    lp.splitter = m_layout.splitterSize;
-    lp.minW = m_layout.minPanelW;
-    return lp;
-}
-
-void GUISkills::ApplyColumnDrag(int colIndex, float dx) {
-    if (dx == 0.0f) return;
-    float w[kMaxColumns];
-    const int n = CollectWidths(w);
-    PanelLayout::DragSplitter(w, n, colIndex, dx, ColumnParams());
-    StoreWidths(w, n);
-}
-
-void GUISkills::NormalizeColumns() {
-    float w[kMaxColumns];
-    const int n = CollectWidths(w);
-    PanelLayout::Params lp = ColumnParams();
-    PanelLayout::Sanitize(w, n, lp);
-    PanelLayout::EnsureFlex(w, n);
-    StoreWidths(w, n);
-    // the saved widths may have been made on a larger window: fit them on the
-    // first frame that knows the real window size
-    m_fitColumns = true;
 }
 
 // Title Bar
@@ -1026,28 +941,9 @@ void GUISkills::RenderTabBar(PanelInfo& p, ImVec2 pos, float w, float h) {
         RenderSingleTab(*t, p, ImVec2(x, pos.y + 3), ImVec2(drawW, th), p.activeTab == t->id, i);
         x += tw;
     }
-
-    // FIX (stray tab drag): a drag starts when the button, pressed on a tab of
-    // this panel, moves more than 8 px - wherever the pointer is by then. The
-    // old check ran for the tab under the cursor whenever any button was held,
-    // so a press on a splitter or inside a tab's content that slid over a tab
-    // bar dragged that tab away (it changed panel, order or floated).
-    if (!m_dragging && m_tabPressPanelId == p.id && ImGui::IsMouseDown(0)) {
-        ImGuiIO& io = ImGui::GetIO();
-        float dx = io.MousePos.x - m_dragStartPos.x;
-        float dy = io.MousePos.y - m_dragStartPos.y;
-        if (sqrtf(dx * dx + dy * dy) > 8.0f) {
-            BeginTabDrag(m_tabPressId, p.id,
-                ImVec2(io.MousePos.x - m_tabPressRect.x, io.MousePos.y - m_tabPressRect.y),
-                m_tabPressIndex);
-            m_tabPressId.clear();
-            m_tabPressPanelId.clear();
-        }
-    }
 }
 
 void GUISkills::RenderSingleTab(const TabInfo& t, PanelInfo& p, ImVec2 pos, ImVec2 sz, bool active, int tabIndex) {
-    (void)tabIndex;   // kept for the header's signature; the drag uses m_tabPressIndex
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 mx(pos.x + sz.x, pos.y + sz.y);
     ImGuiIO& io = ImGui::GetIO();
@@ -1073,13 +969,21 @@ void GUISkills::RenderSingleTab(const TabInfo& t, PanelInfo& p, ImVec2 pos, ImVe
             // code kept a stale m_dragStartPos when the previous click was on a
             // different tab, causing an instant 8px-threshold "teleport" drag.
             m_dragStartPos = io.MousePos;
-            // FIX (stray tab drag): remember the tab the button went down on -
-            // only this tab may start a drag (see RenderTabBar).
-            m_tabPressId = t.id;
-            m_tabPressPanelId = p.id;
-            m_tabPressIndex = tabIndex;
-            m_tabPressRect = pos;
             m_focusedPanelId = p.id;
+        }
+
+        if (ImGui::IsMouseDown(0) && !m_dragging) {
+            float dx = io.MousePos.x - m_dragStartPos.x;
+            float dy = io.MousePos.y - m_dragStartPos.y;
+
+            // FIX (drag bug): only start a drag while the mouse is still over THIS tab.
+            // Previously, holding the button down and sliding onto a neighbouring tab
+            // started dragging the neighbour instead of the clicked one.
+            if (sqrtf(dx * dx + dy * dy) > 8.0f)
+                BeginTabDrag(t.id, p.id,
+                    ImVec2(io.MousePos.x - pos.x,
+                        io.MousePos.y - pos.y),
+                    tabIndex);
         }
 
         // FIX (context menu bug): the tab context menu was fully implemented
@@ -1122,9 +1026,6 @@ void GUISkills::RenderTabContent(PanelInfo& p, ImVec2 pos, ImVec2 sz) {
         m_focusedPanelId = p.id;
     }
 
-    // flight recorder: name the tab being rendered so a crash log can say
-    // exactly which renderer was running (v7 diagnostics)
-    FlightWhere("tab %s in panel %s", p.activeTab.c_str(), p.id.c_str());
     t->render();
     ImGui::EndChild();
 
@@ -1184,7 +1085,6 @@ void GUISkills::RenderSingleFloatWindow(size_t idx) {
     std::string tabId = m_floats[idx].tabId;
     ImVec2 pos = m_floats[idx].pos, size = m_floats[idx].size;
     bool isFirstFrame = m_floats[idx].firstFrame;
-    ImGuiIO& io = ImGui::GetIO();   // FIX (x1): used by the float-dock guard below
 
     TabInfo* t = FindTab(tabId);
     if (!t) return;
@@ -1248,17 +1148,7 @@ void GUISkills::RenderSingleFloatWindow(size_t idx) {
         }
 
         if (ImGui::IsMouseReleased(0) && !hoverPanelId.empty()) {
-            // FIX (x1, "kapanıp çöküyor" hissi): only dock the float when the
-            // mouse actually DRAGGED (was pressed far from where it was
-            // released) AND the float is the focused window (its title bar
-            // drag). A simple click inside the content area while the cursor
-            // happens to be over a panel tab bar used to dock the window away
-            // without warning.
-            ImVec2 clickDelta(ImGui::GetMousePos().x - io.MouseClickedPos[0].x,
-                ImGui::GetMousePos().y - io.MouseClickedPos[0].y);
-            float dragDist = sqrtf(clickDelta.x * clickDelta.x + clickDelta.y * clickDelta.y);
-            bool draggingWindow = ImGui::IsWindowFocused() && dragDist > 12.0f;
-            if (draggingWindow && idx < m_floats.size() && m_floats[idx].tabId == tabId) {
+            if (idx < m_floats.size() && m_floats[idx].tabId == tabId) {
                 m_floats[idx].wantDock = true;
                 m_floats[idx].dockTarget = hoverPanelId;
                 m_floats[idx].dockIndex = hoverIndex;
@@ -1346,17 +1236,10 @@ void GUISkills::ProcessPendingOps() {
             RemoveTabFromAllPanels(op.tabId);
             RemoveTabFromFloats(op.tabId);
             if (PanelInfo* p = FindPanel(op.targetPanel)) {
-                // FIX (x1-class): a tab can already exist in the target panel
-                // if two drag operations queued in the same frame; inserting
-                // again duplicated it and left the layout in an inconsistent
-                // state (duplicate ids in tabIds / drop index math).
-                if (std::find(p->tabIds.begin(), p->tabIds.end(), op.tabId) == p->tabIds.end()) {
-                    if (op.insertIndex >= 0 && op.insertIndex <= (int)p->tabIds.size())
-                        p->tabIds.insert(p->tabIds.begin() + op.insertIndex, op.tabId);
-                    else p->tabIds.push_back(op.tabId);
-                }
+                if (op.insertIndex >= 0 && op.insertIndex <= (int)p->tabIds.size())
+                    p->tabIds.insert(p->tabIds.begin() + op.insertIndex, op.tabId);
+                else p->tabIds.push_back(op.tabId);
                 p->activeTab = op.tabId;
-                if (OnTabPanelChanged) OnTabPanelChanged(op.tabId, op.targetPanel);
             }
             break;
         case PendingOp::REORDER:
@@ -1382,9 +1265,6 @@ void GUISkills::ProcessPendingOps() {
                 if (!exists) {
                     FloatWin fw; fw.tabId = op.tabId; fw.pos = op.pos; fw.size = ImVec2(400, 300); fw.firstFrame = true;
                     m_floats.push_back(fw);
-                    // FIX (x1-class): floats are not in any panel; report the
-                    // move so external bookkeeping does not keep a stale panel.
-                    if (OnTabPanelChanged) OnTabPanelChanged(op.tabId, "");
                 }
             }
             break;
@@ -1405,14 +1285,10 @@ void GUISkills::ProcessPendingOps() {
             int dockIdx = m_floats[i].dockIndex;
             m_floats.erase(m_floats.begin() + i);
             if (PanelInfo* p = FindPanel(target)) {
-                // FIX (x1-class): same duplicate-guard as the DOCK op above.
-                if (std::find(p->tabIds.begin(), p->tabIds.end(), tabId) == p->tabIds.end()) {
-                    if (dockIdx >= 0 && dockIdx <= (int)p->tabIds.size())
-                        p->tabIds.insert(p->tabIds.begin() + dockIdx, tabId);
-                    else p->tabIds.push_back(tabId);
-                }
+                if (dockIdx >= 0 && dockIdx <= (int)p->tabIds.size())
+                    p->tabIds.insert(p->tabIds.begin() + dockIdx, tabId);
+                else p->tabIds.push_back(tabId);
                 p->activeTab = tabId;
-                if (OnTabPanelChanged) OnTabPanelChanged(tabId, target);
             }
         }
         else ++i;
@@ -1564,27 +1440,6 @@ void GUISkills::ShowSettings(bool* open) {
     ImGui::End();
 }
 
-// FIX (layout.cfg parsing): one unreadable number used to throw out of the
-// whole block, so everything after it (panel tabs, float windows) was
-// silently skipped. Values that do not parse keep their current value.
-static float ParseFloat(const std::string& s, float fallback) {
-    try {
-        size_t used = 0;
-        const float v = std::stof(s, &used);
-        return (used > 0 && std::isfinite(v)) ? v : fallback;
-    }
-    catch (...) { return fallback; }
-}
-
-static int ParseInt(const std::string& s, int fallback) {
-    try {
-        size_t used = 0;
-        const int v = std::stoi(s, &used);
-        return (used > 0) ? v : fallback;
-    }
-    catch (...) { return fallback; }
-}
-
 void GUISkills::SaveLayout(const std::string& path) {
     std::ofstream f(path);
     if (!f) return;
@@ -1637,52 +1492,33 @@ void GUISkills::LoadLayout(const std::string& path) {
         size_t eq = ln.find('=');
         if (eq != std::string::npos) {
             std::string k = ln.substr(0, eq), v = ln.substr(eq + 1);
-            // FIX (v8, session restore): layout.cfg written on Windows ends
-            // every line with \r\n; getline keeps the \r, so the LAST token
-            // of every list ("sections_1\r") never matched a tab id and each
-            // panel silently lost its last tab on restore.
-            while (!k.empty() && (k.back() == ' ' || k.back() == '\r' || k.back() == '\t')) k.pop_back();
-            while (!v.empty() && (v.back() == ' ' || v.back() == '\r' || v.back() == '\t')) v.pop_back();
-            while (!v.empty() && (v[0] == ' ' || v[0] == '\r' || v[0] == '\t')) v.erase(0, 1);
+            while (!k.empty() && k.back() == ' ') k.pop_back();
+            while (!v.empty() && v[0] == ' ') v.erase(0, 1);
             cfg[k] = v;
         }
     }
 
     try {
-        if (cfg.count("zoom")) m_layout.zoom = ParseFloat(cfg["zoom"], m_layout.zoom);
+        if (cfg.count("zoom")) m_layout.zoom = std::stof(cfg["zoom"]);
         if (cfg.count("gradient")) m_theme.gradient = (cfg["gradient"] == "1");
 
         if (cfg.count("col_count")) {
-            // FIX (hang at start): a count above the column limit (or below the
-            // three base columns) looped forever - AddColumn() refuses and the
-            // loop asked again. The count is clamped to what the layout allows.
-            const int colCount = std::clamp(ParseInt(cfg["col_count"], (int)m_columns.size()), 3, kMaxColumns);
+            int colCount = std::stoi(cfg["col_count"]);
 
             while ((int)m_columns.size() < colCount) {
                 AddColumn();
             }
-            // FIX: the same way a column is removed at run time. Popping the
-            // entry alone left the column's panels and their tabs behind as
-            // panels without a column.
             while ((int)m_columns.size() > colCount && (int)m_columns.size() > 3) {
-                RemoveColumn();
+                m_columns.pop_back();
             }
 
-            // every entry the file has for a column that exists is applied
-            for (int i = 0; i < (int)m_columns.size(); i++) {
+            for (int i = 0; i < colCount && i < (int)m_columns.size(); i++) {
                 std::string p = "col" + std::to_string(i) + "_";
-                if (cfg.count(p + "width")) m_columns[i].width = ParseFloat(cfg[p + "width"], m_columns[i].width);
-                if (cfg.count(p + "ratio")) m_columns[i].ratio = std::clamp(ParseFloat(cfg[p + "ratio"], m_columns[i].ratio), 0.1f, 0.9f);
+                if (cfg.count(p + "width")) m_columns[i].width = std::stof(cfg[p + "width"]);
+                if (cfg.count(p + "ratio")) m_columns[i].ratio = std::stof(cfg[p + "ratio"]);
                 if (cfg.count(p + "resizable")) m_columns[i].resizable = (cfg[p + "resizable"] == "1");
             }
         }
-
-        // FIX (x2): repair a layout saved by an older build. Its centre column
-        // was pinned at a clamp value (nothing left flex), so the panels
-        // crowded to the left with an empty gap - or ran off the window on a
-        // smaller screen. The centre becomes flex again and oversized widths
-        // are fitted on the first frame that knows the real window size.
-        NormalizeColumns();
 
         if (!m_columns.empty() && m_columns[0].width > 0) m_layout.leftW = m_columns[0].width;
         if (m_columns.size() >= 2) m_layout.centerRatio = m_columns[1].ratio;
@@ -1716,17 +1552,17 @@ void GUISkills::LoadLayout(const std::string& path) {
         }
 
         if (cfg.count("float_count")) {
-            const int fc = std::max(0, ParseInt(cfg["float_count"], 0));
+            int fc = std::stoi(cfg["float_count"]);
             m_floats.clear();
             for (int i = 0; i < fc; i++) {
                 std::string p = "float" + std::to_string(i);
                 if (cfg.count(p + "_tab")) {
                     FloatWin fw;
                     fw.tabId = cfg[p + "_tab"];
-                    if (cfg.count(p + "_x")) fw.pos.x = ParseFloat(cfg[p + "_x"], fw.pos.x);
-                    if (cfg.count(p + "_y")) fw.pos.y = ParseFloat(cfg[p + "_y"], fw.pos.y);
-                    if (cfg.count(p + "_w")) fw.size.x = std::max(ParseFloat(cfg[p + "_w"], fw.size.x), 60.0f);
-                    if (cfg.count(p + "_h")) fw.size.y = std::max(ParseFloat(cfg[p + "_h"], fw.size.y), 60.0f);
+                    if (cfg.count(p + "_x")) fw.pos.x = std::stof(cfg[p + "_x"]);
+                    if (cfg.count(p + "_y")) fw.pos.y = std::stof(cfg[p + "_y"]);
+                    if (cfg.count(p + "_w")) fw.size.x = std::stof(cfg[p + "_w"]);
+                    if (cfg.count(p + "_h")) fw.size.y = std::stof(cfg[p + "_h"]);
                     fw.firstFrame = true;
                     if (m_tabs.count(fw.tabId)) {
                         RemoveTabFromAllPanels(fw.tabId);

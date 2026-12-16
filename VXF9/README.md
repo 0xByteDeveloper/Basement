@@ -1,59 +1,65 @@
-# MVPimguiForm_YeniNesilX_F9 — Kaynak Kod (v12, 2026-12-16)
+# MVPimguiForm_YeniNesilX_F9 — Kaynak Kod (v10 / x8)
 
-Bu klasör **MVPimguiForm_YeniNesilX_F9**'un tam kaynak kodudur:
-x11 **YeniNesil kabuğu** (sol ray + sayfa sistemi) + **F09 "Izgara"** form preset'i
-(`MVP_FORM_VARIANT=9`) ile derlenmiş tek exe üretir.
+Bu klasör **MVPimguiForm_YeniNesilX_F9**'un tam kaynak kodudur. Bu exe,
+**KlasikX derlemesidir**: F9'e basınca açılan canlı tasarım seçicisinde
+**"KlasikX — KLASIK + x1 sol ray + x2 ciron daralt + x3 alan modlari"**
+(tasarım **61**) **seçili** gelir.
+
+- Orijinal x64 exe md5: `89d3b62ce3145ae978dff3d2967dc516` (5.309.440 bayt)
+- Orijinal x86 exe md5: `8555c821a9f1c161f2e8cce8acb869fb`
+
+## KlasikX ne demek (3 kural)
+
+| Kural | Açıklama |
+| --- | --- |
+| **x1 SOL RAY** | 64px sol ray, tek harf ikon + kısa ad (D/Disasm, H/Hex...). Ray 5 görünüm seçer: Disasm, Hex, Imports, Sections, Strings |
+| **x2 CİRON DARALT** | Rayın sol kenarındaki yuvarlak çiron düğme: tıkla → ray 26px ince şeride daralır; tekrar tıkla → geri açılır |
+| **x3 ALAN MODLARI** | "ALAN:" çubuğundan çalışma alanı dağılımı: ÜST-ALT 2, YAN-YANA 2, ÜÇ SÜTUN, L KÖŞE, 2x2 DÖRTLÜ, FOKUS |
+
+## F9 tasarım seçicisi
+
+Her exe'de **F9** ile 82 düzenin tamamı canlı seçilir (seçim anında uygulanır,
+F9 kapatır):
+
+`0 Klasik · D1-D20 · T1-T20 · U1-U20 · 61 KlasikX · Y1-Y20 (x1x2x3 kollu)`
+
+Bu derlemede gömülü varsayılan (seçili) tasarım: **61 = KlasikX**
+(`-DUI_DESIGN_BUILD=61`, `ui_designs.cpp` içinde `g_uiDesign` başlangıç değeri).
 
 ## İçerik
 
 | Klasör / dosya | Açıklama |
 | --- | --- |
-| `source/` | Tam derleme ağacı: `main.cpp`, `ui_form.*`, `ui_systemtab.*`, `InstanceManager.h`, `GUI_Skills.*`, `ImGui/`, `tests/`, MSVC projesi (`.vcxproj`) |
+| `source/` | Tam derleme ağacı: `main.cpp`, `ui_designs*.cpp` (82 tasarım), `ui_features*` (F8 Özellik Merkezi), `InstanceManager.h`, `ImGui/`, `tests/`, MSVC projeleri |
 | `Lib/x64`, `Lib/x86` | Capstone statik kütüphaneleri (`.a` + `.lib`) |
-| `zig_shims/` | Zig ile çapraz derleme için gerekli Win32 başlık dolapları |
-| `build_F9.sh` | F9 derleme scripti (x64 / x86) |
+| `zig_shims/` | Zig ile çapraz derleme için Win32 başlık dolapları |
+| `build_KlasikX.sh` | Tek komutla KlasikX derlemesi (x64 / x86) |
 
 ## Derleme
 
-### Yol 1 — Zig ile çapraz derleme (test edildi)
-
-Zig 0.11+ kurulu olmalı (`zig` PATH'te):
+### Yol 1 — Zig (test edildi)
 
 ```bash
-./build_F9.sh x64   # -> MVPimguiForm_YeniNesilX_F9.exe (x64)
-./build_F9.sh x86   # -> MVPimguiForm_YeniNesilX_F9.exe (x86)
+./build_KlasikX.sh x64   # -> build-x64/MVPimguiForm_YeniNesilX_F9.exe
+./build_KlasikX.sh x86   # -> build-x86/MVPimguiForm_YeniNesilX_F9.exe
 ```
 
 Bağlantı capstone (`Lib/<arch>`), d3d11, dxgi, dwmapi, psapi, comdlg32 ve
 standart Win32 kütüphaneleriyle yapılır; script PE başlığını GUI subsystem'e
-(2) yamar, böylece konsol penceresi açılmaz.
+(2) yamar (konsol penceresi açılmaz).
 
 ### Yol 2 — Windows + Visual Studio
 
-`source/MVPimguiForm.vcxproj`'yi VS2022'de aç:
+`source/MVPimguiForm.vcxproj`'yi VS2022'de aç, C/C++ → Preprocessor →
+Preprocessor Definitions'a ekle: `UI_DESIGN_BUILD=61`, Linker → Additional
+Library Directories: `..\Lib\x64`.
 
-1. C/C++ → Preprocessor → Preprocessor Definitions'a ekle:
-   `MVP_NORMAL_FORM;MVP_FORM_VARIANT=9`
-2. Linker → Additional Library Directories: `..\Lib\x64`
-3. Platform: x64 / Win32
+## Diğer exe'ler aynı kaynaktan
 
-## Variant sistemi
-
-Aynı kaynak ağacı `-DMVP_FORM_VARIANT=N` (1–20) ile 20 farklı yerleşim
-preseti üretir; 0 = NormalForm. **F9 = Izgara** preseti (ızgara yerleşim,
-`-DMVP_NORMAL_FORM -DMVP_FORM_VARIANT=9`).
-
-## YeniNesil kabuğu (x11) özellikleri
-
-- Sol ray: FirstLook / SimRevWorld / Resources sayfaları
-- PackerViewer: PE-lite entropi analizi + packer kararı
-- PartYönetimPanel: Instance / Tab / Panel Manager, topmost
-- Arama kutusu + "Alan:" seçici, daire/ satır öğeleri
-- Shift ile panel kolu (birleştir / ayır), tekli panel ekleme
+Aynı kaynak `-DUI_DESIGN_BUILD=N` ile 81 farklı exe üretir
+(`source/scripts/build_ui_designs.sh`): 0-60 = klasik + D + T + U serisi,
+**61 = KlasikX (bu exe)**, 62-81 = Y1-Y20 temaları (hepsi x1/x2/x3 kollu).
 
 ## Testler
 
-- `form_harness`: 100 test / 0 hata
-- `systemtab_harness`: 46 test / 0 hata
-- `packer_test`: 5 test / 0 hata
-- ASAN: temiz
+Gerçek renderer harness: 2.827 kare, 157 kontrol, 0 hata.
